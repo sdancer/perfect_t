@@ -339,8 +339,8 @@ impl StrafeApp {
 
         // Labels on left
         let a_y = rect.top() + 20.0;
-        let d_y = rect.top() + 45.0;
-        let click_y = rect.top() + 65.0;
+        let mid_y = rect.top() + 40.0;  // Middle row for clicks
+        let d_y = rect.top() + 60.0;
 
         painter.text(
             Pos2::new(rect.left() + 5.0, a_y),
@@ -355,13 +355,6 @@ impl StrafeApp {
             "D",
             egui::FontId::proportional(12.0),
             Color32::from_rgb(100, 140, 200),
-        );
-        painter.text(
-            Pos2::new(rect.left() + 5.0, click_y),
-            egui::Align2::LEFT_CENTER,
-            "●",
-            egui::FontId::proportional(10.0),
-            Color32::from_rgb(255, 100, 100),
         );
 
         let timeline_left = rect.left() + 25.0;
@@ -399,18 +392,28 @@ impl StrafeApp {
             Stroke::new(2.0, Color32::from_rgb(255, 255, 100)),
         );
 
-        // Process events to find A and D bars
+        // Process events to find A and D bars, and analyze clicks
         let mut a_bars: Vec<(f64, f64)> = Vec::new(); // (start_ms_from_now, end_ms_from_now)
         let mut d_bars: Vec<(f64, f64)> = Vec::new();
-        let mut clicks: Vec<f64> = Vec::new();
+        let mut clicks: Vec<(f64, bool)> = Vec::new(); // (ms_from_now, is_good_click)
 
         let mut a_start: Option<Instant> = None;
         let mut d_start: Option<Instant> = None;
+        let mut last_direction: Option<bool> = None; // true = A, false = D
+        let mut last_release: Option<Instant> = None;
 
         for event in &self.events {
             let ms_from_now = now.duration_since(event.timestamp).as_secs_f64() * 1000.0;
             if ms_from_now > window_ms {
-                continue; // Outside visible window
+                // Still process to track state, but don't add bars
+                match event.event_type {
+                    EventType::APress => { a_start = Some(event.timestamp); }
+                    EventType::ARelease => { a_start = None; last_direction = Some(true); last_release = Some(event.timestamp); }
+                    EventType::DPress => { d_start = Some(event.timestamp); }
+                    EventType::DRelease => { d_start = None; last_direction = Some(false); last_release = Some(event.timestamp); }
+                    EventType::Click => {}
+                }
+                continue;
             }
 
             match event.event_type {
@@ -424,6 +427,8 @@ impl StrafeApp {
                         a_bars.push((start_ms, end_ms));
                     }
                     a_start = None;
+                    last_direction = Some(true); // Was moving with A
+                    last_release = Some(event.timestamp);
                 }
                 EventType::DPress => {
                     d_start = Some(event.timestamp);
@@ -435,9 +440,53 @@ impl StrafeApp {
                         d_bars.push((start_ms, end_ms));
                     }
                     d_start = None;
+                    last_direction = Some(false); // Was moving with D
+                    last_release = Some(event.timestamp);
                 }
                 EventType::Click => {
-                    clicks.push(ms_from_now);
+                    // Determine if this is a good click (deadzone)
+                    let a_held = a_start.is_some();
+                    let d_held = d_start.is_some();
+
+                    let is_good = if !a_held && !d_held {
+                        // No movement - good click
+                        true
+                    } else if a_held && !d_held {
+                        // A is held - check if it's a valid counter-strafe from D
+                        if let (Some(a_press), Some(last_dir), Some(last_rel)) = (a_start, last_direction, last_release) {
+                            // Must be opposite direction AND opposite released within 100ms of this press
+                            let ms_since_opposite_release = a_press.duration_since(last_rel).as_secs_f64() * 1000.0;
+                            if !last_dir && ms_since_opposite_release <= 100.0 {
+                                // Valid counter-strafe, check click timing
+                                let ms_since_press = event.timestamp.duration_since(a_press).as_secs_f64() * 1000.0;
+                                ms_since_press >= 20.0 && ms_since_press <= 100.0
+                            } else {
+                                false // Not a valid counter-strafe
+                            }
+                        } else {
+                            false
+                        }
+                    } else if d_held && !a_held {
+                        // D is held - check if it's a valid counter-strafe from A
+                        if let (Some(d_press), Some(last_dir), Some(last_rel)) = (d_start, last_direction, last_release) {
+                            // Must be opposite direction AND opposite released within 100ms of this press
+                            let ms_since_opposite_release = d_press.duration_since(last_rel).as_secs_f64() * 1000.0;
+                            if last_dir && ms_since_opposite_release <= 100.0 {
+                                // Valid counter-strafe, check click timing
+                                let ms_since_press = event.timestamp.duration_since(d_press).as_secs_f64() * 1000.0;
+                                ms_since_press >= 20.0 && ms_since_press <= 100.0
+                            } else {
+                                false // Not a valid counter-strafe
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        // Both held - not good
+                        false
+                    };
+
+                    clicks.push((ms_from_now, is_good));
                 }
             }
         }
@@ -488,12 +537,37 @@ impl StrafeApp {
             painter.rect_filled(bar_rect, Rounding::same(2.0), color);
         }
 
-        // Draw clicks
-        for ms_from_now in &clicks {
+        // Draw clicks - position based on whether click falls within A or D bar
+        // Color based on whether it's a good (deadzone) click or bad click
+        for (ms_from_now, is_good) in &clicks {
             let x = timeline_right - (*ms_from_now * pixels_per_ms) as f32;
             if x >= timeline_left {
-                painter.circle_filled(Pos2::new(x, click_y), 5.0, Color32::from_rgb(255, 80, 80));
-                painter.circle_stroke(Pos2::new(x, click_y), 5.0, Stroke::new(1.0, Color32::WHITE));
+                // Check if click falls within an A bar (start_ms >= click >= end_ms, since time flows backward)
+                let in_a_bar = a_bars.iter().any(|(start_ms, end_ms)| {
+                    *ms_from_now <= *start_ms && *ms_from_now >= *end_ms
+                });
+                // Check if click falls within a D bar
+                let in_d_bar = d_bars.iter().any(|(start_ms, end_ms)| {
+                    *ms_from_now <= *start_ms && *ms_from_now >= *end_ms
+                });
+
+                let click_draw_y = if in_a_bar {
+                    a_y  // Draw on A bar
+                } else if in_d_bar {
+                    d_y  // Draw on D bar
+                } else {
+                    mid_y  // Draw in middle
+                };
+
+                // Green = good deadzone click, Red = bad click
+                let click_color = if *is_good {
+                    Color32::from_rgb(80, 255, 80)  // Green for good
+                } else {
+                    Color32::from_rgb(255, 80, 80)  // Red for bad
+                };
+
+                painter.circle_filled(Pos2::new(x, click_draw_y), 5.0, click_color);
+                painter.circle_stroke(Pos2::new(x, click_draw_y), 5.0, Stroke::new(1.0, Color32::WHITE));
             }
         }
     }
